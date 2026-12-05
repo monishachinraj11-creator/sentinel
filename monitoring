@@ -1,0 +1,49 @@
+"""Simulated metric + log collection. No real systems are touched."""
+import random
+from models import Metric, Log
+
+# Demonstration data (NOT real infrastructure measurements)
+FAILURE_VALUES = {"cpu_usage": 95.0, "memory_usage": 90.0, "response_time": 5.2, "error_rate": 15.0}
+RECOVERED_VALUES = {"cpu_usage": 35.0, "memory_usage": 45.0, "response_time": 0.4, "error_rate": 0.0}
+
+FAILURE_LOGS = [
+    ("ERROR", "Request timeout after 5000ms on /api/orders"),
+    ("WARN", "Heap usage at 90% - GC pauses exceeding 800ms"),
+    ("ERROR", "Connection pool exhausted (50/50 connections in use)"),
+    ("ERROR", "HTTP 500 rate above 15% over the last 60s"),
+    ("WARN", "Worker threads saturated: CPU at 95%"),
+]
+
+
+def normal_values():
+    return {
+        "cpu_usage": round(random.uniform(25, 45), 1),
+        "memory_usage": round(random.uniform(35, 55), 1),
+        "response_time": round(random.uniform(0.2, 0.6), 2),
+        "error_rate": round(random.uniform(0, 1.5), 2),
+    }
+
+
+def add_log(db, service_id, level, message):
+    log = Log(service_id=service_id, log_level=level, message=message)
+    db.add(log)
+    return log
+
+
+def record_metric(db, service_id, values):
+    metric = Metric(service_id=service_id, **values)
+    db.add(metric)
+    db.flush()
+    return metric
+
+
+def simulate(db, service, mode):
+    """Insert one simulated metric reading (and logs) for a service."""
+    if mode == "failure":
+        metric = record_metric(db, service.id, dict(FAILURE_VALUES))
+        for level, msg in FAILURE_LOGS:
+            add_log(db, service.id, level, msg)
+    else:
+        metric = record_metric(db, service.id, normal_values())
+        add_log(db, service.id, "INFO", "Health check passed - all metrics within normal range")
+    return metric
