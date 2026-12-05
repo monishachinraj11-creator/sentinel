@@ -1,0 +1,202 @@
+from dotenv import load_dotenv
+load_dotenv()
+
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from fastapi import FastAPI, Depends, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy.orm import Session
+
+from database import init_db, get_db, SessionLocal
+from models import Service, Metric, Incident, RecoveryAction, Log
+from schemas import (SimulateRequest, DetectRequest, IncidentRef, ApproveRequest, RejectRequest,
+                     service_to_dict, metric_to_dict, log_to_dict, incident_to_dict, action_to_dict, ts)
+from seed import seed_if_empty
+import monitoring
+from incident_manager import detect_incidents, ACTIVE_STATUSES
+from ai_engine import analyze_incident
+from recovery_engine import recommend_action, approve_and_execute, reject_action
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    with SessionLocal() as db:
+        seed_if_empty(db)
+    yield
+
+
+app = FastAPI(title="SentinelOps API", version="1.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+
+def get_or_404(db, model, obj_id, name):
+    obj = db.get(model, obj_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail=f"{name} {obj_id} not found")
+    return obj
+
+
+@app.get("/api/health")
+def health(db: Session = Depends(get_db)):
+    db.query(Service).count()  # proves DB is reachable
+    return {"status": "ok", "database": "connected"}
+
+
+@app.get("/api/services")
+def list_services(db: Session = Depends(get_db)):
+    out = []
+    for s in db.query(Service).order_by(Service.id).all():
+        m = db.query(Metric).filter(Metric.service_id == s.id).order_by(Metric.id.desc()).first()
+        d = service_to_dict(s)
+        d["latest_metrics"] = metric_to_dict(m) if m else None
+        out.append(d)
+    return out
+
+
+@app.get("/api/metrics")
+def list_metrics(service_id: int | None = Query(None, gt=0), limit: int = Query(50, ge=1, le=500),
+                 db: Session = Depends(get_db)):
+    q = db.query(Metric)
+    if service_id:
+        q = q.filter(Metric.service_id == service_id)
+    rows = q.order_by(Metric.id.desc()).limit(limit).all()
+    return [metric_to_dict(m) for m in reversed(rows)]  # oldest -> newest (good for charts)
+
+
+@app.post("/api/metrics/simulate")
+def simulate_metrics(req: SimulateRequest, db: Session = Depends(get_db)):
+    service = get_or_404(db, Service, req.service_id, "Service")
+    metric = monitoring.simulate(db, service, req.mode)
+    db.commit()
+    created, skipped = [], []
+    if req.auto_detect and req.mode == "failure":
+        created, skipped = detect_incidents(db, service.id)
+    db.refresh(service)
+    return {"metric": metric_to_dict(metric), "service": service_to_dict(service),
+            "incident": created[0] if created else None, "duplicate_skipped": bool(skipped)}
+
+
+@app.get("/api/dashboard")
+def dashboard(db: Session = Depends(get_db)):
+    services = db.query(Service).order_by(Service.id).all()
+    latest, series = [], []
+    for s in services:
+        rows = db.query(Metric).filter(Metric.service_id == s.id).order_by(Metric.id.desc()).limit(20).all()
+        if rows:
+            latest.append(rows[0])
+            series.append(rows[::-1])
+
+    def avg(field):
+        return round(sum(getattr(m, field) for m in latest) / len(latest), 2) if latest else 0
+
+    n = min((len(r) for r in series), default=0)
+    trend = []
+    for i in range(n):
+        pts = [r[len(r) - n + i] for r in series]
+        trend.append({"time": ts(pts[-1].recorded_at),
+                      "cpu_usage": round(sum(p.cpu_usage for p in pts) / len(pts), 2),
+                      "memory_usage": round(sum(p.memory_usage for p in pts) / len(pts), 2),
+                      "response_time": round(sum(p.response_time for p in pts) / len(pts), 2),
+                      "error_rate": round(sum(p.error_rate for p in pts) / len(pts), 2)})
+    active = db.query(Incident).filter(Incident.status.in_(ACTIVE_STATUSES)).all()
+    critical = sum(1 for i in active if i.severity == "critical")
+    recent = db.query(Incident).order_by(Incident.id.desc()).limit(5).all()
+    return {
+        "total_services": len(services),
+        "healthy_services": sum(1 for s in services if s.status == "healthy"),
+        "active_incidents": len(active),
+        "critical_alerts": critical,
+        "avg_cpu": avg("cpu_usage"), "avg_memory": avg("memory_usage"),
+        "avg_response_time": avg("response_time"), "avg_error_rate": avg("error_rate"),
+        "system_health": "critical" if critical else ("degraded" if active else "healthy"),
+        "trend": trend,
+        "recent_incidents": [incident_to_dict(i) for i in recent],
+    }
+
+
+@app.get("/api/incidents")
+def list_incidents(q: str | None = None, severity: str | None = None, status: str | None = None,
+                   db: Session = Depends(get_db)):
+    query = db.query(Incident).join(Service)
+    if severity:
+        query = query.filter(Incident.severity == severity)
+    if status:
+        query = query.filter(Incident.status == status)
+    if q:
+        like = f"%{q}%"
+        query = query.filter(Incident.incident_type.ilike(like) | Incident.root_cause.ilike(like)
+                             | Incident.description.ilike(like) | Service.service_name.ilike(like))
+        if q.isdigit():
+            query = query.union(db.query(Incident).join(Service).filter(Incident.id == int(q)))
+    return [incident_to_dict(i) for i in query.order_by(Incident.id.desc()).all()]
+
+
+@app.post("/api/incidents/detect")
+def detect(req: DetectRequest, db: Session = Depends(get_db)):
+    if req.service_id:
+        get_or_404(db, Service, req.service_id, "Service")
+    created, skipped = detect_incidents(db, req.service_id)
+    return {"created": created, "duplicates_skipped": skipped}
+
+
+@app.post("/api/ai/analyze")
+def ai_analyze(req: IncidentRef, db: Session = Depends(get_db)):
+    incident = get_or_404(db, Incident, req.incident_id, "Incident")
+    metrics = (db.query(Metric).filter(Metric.service_id == incident.service_id)
+               .order_by(Metric.id.desc()).limit(5).all())
+    logs = (db.query(Log).filter(Log.service_id == incident.service_id)
+            .order_by(Log.id.desc()).limit(10).all())
+    analysis = analyze_incident(incident_to_dict(incident), [metric_to_dict(m) for m in metrics],
+                                [log_to_dict(l) for l in logs])
+    incident.root_cause = analysis["possible_root_cause"]
+    incident.ai_analysis = json.dumps(analysis)
+    if incident.status == "open":
+        incident.status = "analyzed"
+    db.commit()
+    db.refresh(incident)
+    return {"incident": incident_to_dict(incident), "analysis": analysis,
+            "related_logs": [log_to_dict(l) for l in logs],
+            "related_metrics": [metric_to_dict(m) for m in reversed(metrics)]}
+
+
+@app.post("/api/recovery/recommend")
+def recovery_recommend(req: IncidentRef, db: Session = Depends(get_db)):
+    incident = get_or_404(db, Incident, req.incident_id, "Incident")
+    if incident.status == "resolved":
+        raise HTTPException(status_code=400, detail="Incident is already resolved")
+    if not incident.ai_analysis:
+        ai_analyze(req, db)  # analyse first if the user skipped that step
+        db.refresh(incident)
+    return action_to_dict(recommend_action(db, incident))
+
+
+@app.post("/api/recovery/approve")
+def recovery_approve(req: ApproveRequest, db: Session = Depends(get_db)):
+    action = get_or_404(db, RecoveryAction, req.action_id, "Recovery action")
+    if action.approval_status != "pending":
+        raise HTTPException(status_code=400, detail=f"Action already {action.approval_status}")
+    action, verification = approve_and_execute(db, action, req.approved_by)
+    return {"action": action_to_dict(action), "verification": verification,
+            "incident": incident_to_dict(action.incident)}
+
+
+@app.post("/api/recovery/reject")
+def recovery_reject(req: RejectRequest, db: Session = Depends(get_db)):
+    action = get_or_404(db, RecoveryAction, req.action_id, "Recovery action")
+    if action.approval_status != "pending":
+        raise HTTPException(status_code=400, detail=f"Action already {action.approval_status}")
+    return action_to_dict(reject_action(db, action, req.reason))
+
+
+@app.get("/api/recovery/history")
+def recovery_history(db: Session = Depends(get_db)):
+    return [action_to_dict(a) for a in db.query(RecoveryAction).order_by(RecoveryAction.id.desc()).all()]
+
+
+# Serve the frontend (added in Batch 2). Must be LAST so it never shadows /api routes.
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+if FRONTEND_DIR.exists():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
