@@ -1,0 +1,36 @@
+from models import Service, Incident
+from anomaly_detection import detect_anomaly
+from monitoring import add_log
+from schemas import incident_to_dict
+
+# An incident in one of these states is "active" - no duplicate will be created.
+ACTIVE_STATUSES = ("open", "analyzed", "action_pending", "recovery_failed")
+
+
+def has_active_incident(db, service_id):
+    return db.query(Incident).filter(Incident.service_id == service_id,
+                                     Incident.status.in_(ACTIVE_STATUSES)).first() is not None
+
+
+def detect_incidents(db, service_id=None):
+    """Run anomaly detection and create incidents. Returns (created, skipped_service_names)."""
+    query = db.query(Service)
+    if service_id:
+        query = query.filter(Service.id == service_id)
+    created, skipped = [], []
+    for service in query.all():
+        result = detect_anomaly(db, service.id)
+        if not result:
+            continue
+        if has_active_incident(db, service.id):
+            skipped.append(service.service_name)  # duplicate prevention
+            continue
+        incident = Incident(service_id=service.id, incident_type=result["incident_type"],
+                            severity=result["severity"], description=result["description"], status="open")
+        db.add(incident)
+        service.status = "critical" if result["severity"] == "critical" else "degraded"
+        add_log(db, service.id, "ERROR", f"Incident detected: {result['incident_type']} ({result['severity']})")
+        db.flush()
+        created.append(incident)
+    db.commit()
+    return [incident_to_dict(i) for i in created], skipped
