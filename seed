@@ -1,0 +1,33 @@
+"""Sample data. Run `python seed.py --reset` to wipe and recreate the database."""
+import sys
+from datetime import timedelta
+from database import SessionLocal, Base, engine, init_db
+from models import Service, Metric, Log, utcnow
+from monitoring import normal_values
+
+SERVICES = ["web-api", "auth-service", "payment-service", "database-primary", "notification-service"]
+
+
+def seed_if_empty(db):
+    if db.query(Service).count() > 0:
+        return False
+    now = utcnow()
+    for name in SERVICES:
+        service = Service(service_name=name, status="healthy")
+        db.add(service)
+        db.flush()
+        for i in range(20):
+            when = now - timedelta(minutes=(20 - i) * 2)
+            db.add(Metric(service_id=service.id, recorded_at=when, **normal_values()))
+        db.add(Log(service_id=service.id, log_level="INFO", message=f"{name} started successfully", timestamp=now - timedelta(hours=1)))
+        db.add(Log(service_id=service.id, log_level="INFO", message="Health check passed", timestamp=now))
+    db.commit()
+    return True
+
+
+if __name__ == "__main__":
+    if "--reset" in sys.argv:
+        Base.metadata.drop_all(bind=engine)
+    init_db()
+    with SessionLocal() as db:
+        print("Seeded sample data." if seed_if_empty(db) else "Database already has data (use --reset to wipe).")
