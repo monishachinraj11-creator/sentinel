@@ -1,0 +1,54 @@
+"""AI incident investigation.
+
+Batch 1: rule-based MOCK analysis only (works with no API key).
+Batch 3 adds Google Gemini inside analyze_incident() and falls back to this mock.
+"""
+import os
+
+ALLOWED_ACTION_KEYS = ("restart_service", "scale_up", "clear_cache", "rollback_deployment")
+
+ACTION_TEXT = {
+    "restart_service": "Restart the service (simulated rolling restart)",
+    "scale_up": "Scale the service horizontally (simulated: add 2 instances)",
+    "clear_cache": "Flush the application cache and reset connection pools (simulated)",
+    "rollback_deployment": "Roll back to the previous stable deployment (simulated)",
+}
+
+
+def mock_analysis(incident, metrics, logs):
+    m = metrics[0] if metrics else {"cpu_usage": 0, "memory_usage": 0, "response_time": 0, "error_rate": 0}
+    cpu, mem, rt, err = m["cpu_usage"], m["memory_usage"], m["response_time"], m["error_rate"]
+    if cpu >= 85 and mem >= 80:
+        cause = "Resource exhaustion, likely a memory leak causing GC pressure and CPU saturation"
+        others = ["Traffic surge exceeding capacity", "Runaway background job", "Connection pool leak"]
+        key = "restart_service"
+    elif err >= 10:
+        cause = "Faulty recent deployment or failing downstream dependency causing high error rate"
+        others = ["Bad configuration change", "Dependency outage"]
+        key = "rollback_deployment"
+    elif rt >= 3:
+        cause = "Slow queries or exhausted connection pool increasing latency"
+        others = ["Cache miss storm", "Network congestion"]
+        key = "clear_cache"
+    else:
+        cause = "Sudden load increase pushing resource usage above normal"
+        others = ["Inefficient code path", "Scheduled job overlap"]
+        key = "scale_up"
+    evidence = [f"CPU {cpu}%, memory {mem}%, response time {rt}s, error rate {err}%"]
+    evidence += [f"[{l['log_level']}] {l['message']}" for l in logs[:4]]
+    return {
+        "incident_summary": f"{incident['incident_type']} detected on {incident['service_name']}: {incident['description']}",
+        "severity": incident["severity"],
+        "possible_root_cause": cause,
+        "possible_causes": [cause] + others,
+        "evidence": evidence,
+        "recommended_action": ACTION_TEXT[key],
+        "action_key": key,
+        "explanation": f"The metric pattern and logs point to: {cause}. '{key}' is the safest simulated action to restore normal operation.",
+        "analysis_mode": "mock",
+    }
+
+
+def analyze_incident(incident, metrics, logs):
+    """incident: dict, metrics: list of dicts (newest first), logs: list of dicts (newest first)."""
+    return mock_analysis(incident, metrics, logs)
