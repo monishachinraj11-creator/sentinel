@@ -1,0 +1,77 @@
+from datetime import datetime, timezone
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text
+from sqlalchemy.orm import relationship
+from database import Base
+
+
+def utcnow():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class Service(Base):
+    __tablename__ = "services"
+    id = Column(Integer, primary_key=True, index=True)
+    service_name = Column(String(80), unique=True, nullable=False)
+    status = Column(String(20), default="healthy")  # healthy | degraded | critical
+    created_at = Column(DateTime, default=utcnow)
+
+    metrics = relationship("Metric", back_populates="service")
+    incidents = relationship("Incident", back_populates="service")
+
+
+class Metric(Base):
+    __tablename__ = "metrics"
+    id = Column(Integer, primary_key=True, index=True)
+    service_id = Column(Integer, ForeignKey("services.id"), index=True, nullable=False)
+    cpu_usage = Column(Float, nullable=False)
+    memory_usage = Column(Float, nullable=False)
+    response_time = Column(Float, nullable=False)  # seconds
+    error_rate = Column(Float, nullable=False)     # percent
+    recorded_at = Column(DateTime, default=utcnow)
+
+    service = relationship("Service", back_populates="metrics")
+
+
+class Incident(Base):
+    __tablename__ = "incidents"
+    id = Column(Integer, primary_key=True, index=True)
+    service_id = Column(Integer, ForeignKey("services.id"), index=True, nullable=False)
+    incident_type = Column(String(60), nullable=False)
+    severity = Column(String(20), nullable=False)  # critical | high | medium
+    description = Column(Text, default="")
+    root_cause = Column(Text, default="")
+    # open | analyzed | action_pending | recovery_failed | resolved
+    status = Column(String(30), default="open")
+    ai_analysis = Column(Text, default="")  # full JSON from the AI engine
+    created_at = Column(DateTime, default=utcnow)
+
+    service = relationship("Service", back_populates="incidents")
+    actions = relationship("RecoveryAction", back_populates="incident")
+
+
+class RecoveryAction(Base):
+    __tablename__ = "recovery_actions"
+    id = Column(Integer, primary_key=True, index=True)
+    incident_id = Column(Integer, ForeignKey("incidents.id"), index=True, nullable=False)
+    action_key = Column(String(40), nullable=False)       # whitelisted action id
+    recommended_action = Column(Text, nullable=False)     # human readable text
+    explanation = Column(Text, default="")
+    approval_status = Column(String(20), default="pending")   # pending | approved | rejected
+    execution_status = Column(String(20), default="not_executed")  # not_executed | running | completed | failed
+    recovery_result = Column(String(20), default="")      # success | failed | ""
+    approved_by = Column(String(50), default="")
+    before_metrics = Column(Text, default="")
+    after_metrics = Column(Text, default="")
+    created_at = Column(DateTime, default=utcnow)
+    executed_at = Column(DateTime, nullable=True)
+
+    incident = relationship("Incident", back_populates="actions")
+
+
+class Log(Base):
+    __tablename__ = "logs"
+    id = Column(Integer, primary_key=True, index=True)
+    service_id = Column(Integer, ForeignKey("services.id"), index=True, nullable=False)
+    log_level = Column(String(10), default="INFO")
+    message = Column(Text, nullable=False)
+    timestamp = Column(DateTime, default=utcnow)
