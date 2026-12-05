@@ -1,0 +1,74 @@
+"""Recommend and execute recovery actions - SIMULATION ONLY. No shell commands, no real systems."""
+import json
+from models import RecoveryAction, Metric, utcnow
+from ai_engine import ACTION_TEXT, ALLOWED_ACTION_KEYS
+from anomaly_detection import detect_anomaly
+from monitoring import RECOVERED_VALUES, record_metric, add_log
+from schemas import metric_to_dict
+
+ALTERNATIVES = {"restart_service": "scale_up", "scale_up": "rollback_deployment",
+                "clear_cache": "restart_service", "rollback_deployment": "restart_service"}
+
+
+def recommend_action(db, incident):
+    pending = [a for a in incident.actions if a.approval_status == "pending"]
+    if pending:
+        return pending[-1]
+    analysis = json.loads(incident.ai_analysis) if incident.ai_analysis else {}
+    key = analysis.get("action_key")
+    if key not in ALLOWED_ACTION_KEYS:  # whitelist - AI can never invent actions
+        key = "restart_service"
+    action = RecoveryAction(
+        incident_id=incident.id, action_key=key,
+        recommended_action=ACTION_TEXT[key],
+        explanation=analysis.get("explanation", "Standard recovery for this incident type."))
+    db.add(action)
+    incident.status = "action_pending"
+    db.commit()
+    db.refresh(action)
+    return action
+
+
+def reject_action(db, action, reason):
+    action.approval_status = "rejected"
+    action.execution_status = "not_executed"
+    action.recovery_result = ""
+    action.explanation = f"{action.explanation} | Rejected: {reason}"
+    action.incident.status = "analyzed"
+    add_log(db, action.incident.service_id, "INFO", f"Recovery '{action.action_key}' rejected: {reason}")
+    db.commit()
+    return action
+
+
+def approve_and_execute(db, action, approved_by):
+    if action.action_key not in ALLOWED_ACTION_KEYS:
+        raise ValueError("Action is not in the allowed simulated action list")
+    incident, service = action.incident, action.incident.service
+    action.approval_status = "approved"
+    action.approved_by = approved_by
+    action.execution_status = "running"
+
+    before = db.query(Metric).filter(Metric.service_id == service.id).order_by(Metric.id.desc()).first()
+    action.before_metrics = json.dumps(metric_to_dict(before)) if before else ""
+    add_log(db, service.id, "INFO", f"[SIMULATED] '{action.action_key}' approved by {approved_by}; executing")
+
+    after = record_metric(db, service.id, dict(RECOVERED_VALUES))  # simulated post-recovery reading
+    action.after_metrics = json.dumps(metric_to_dict(after))
+    action.executed_at = utcnow()
+    action.execution_status = "completed"
+
+    still_bad = detect_anomaly(db, service.id)  # verification step
+    result = {"verified": still_bad is None, "alternative": None}
+    if still_bad is None:
+        action.recovery_result = "success"
+        incident.status = "resolved"
+        service.status = "healthy"
+        add_log(db, service.id, "INFO", "[SIMULATED] Recovery verified - service healthy")
+    else:
+        action.recovery_result = "failed"
+        incident.status = "recovery_failed"
+        result["alternative"] = ACTION_TEXT[ALTERNATIVES[action.action_key]]
+        add_log(db, service.id, "ERROR", "[SIMULATED] Recovery verification failed")
+    db.commit()
+    db.refresh(action)
+    return action, result
