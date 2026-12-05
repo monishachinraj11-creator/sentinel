@@ -1,0 +1,82 @@
+import json
+from typing import Literal, Optional
+from pydantic import BaseModel, Field
+
+
+# ---------- Request bodies (all inputs are validated) ----------
+class SimulateRequest(BaseModel):
+    service_id: int = Field(gt=0)
+    mode: Literal["normal", "failure"]
+    auto_detect: bool = True  # run anomaly detection right after simulating
+
+
+class DetectRequest(BaseModel):
+    service_id: Optional[int] = Field(default=None, gt=0)
+
+
+class IncidentRef(BaseModel):
+    incident_id: int = Field(gt=0)
+
+
+class ApproveRequest(BaseModel):
+    action_id: int = Field(gt=0)
+    approved_by: str = Field(default="operator", min_length=1, max_length=50)
+
+
+class RejectRequest(BaseModel):
+    action_id: int = Field(gt=0)
+    reason: str = Field(default="Rejected by operator", max_length=200)
+
+
+# ---------- Helpers that turn DB rows into JSON-friendly dicts ----------
+def ts(dt):
+    return dt.isoformat() + "Z" if dt else None
+
+
+def _loads(text):
+    try:
+        return json.loads(text) if text else None
+    except ValueError:
+        return None
+
+
+def service_to_dict(s):
+    return {"id": s.id, "service_name": s.service_name, "status": s.status, "created_at": ts(s.created_at)}
+
+
+def metric_to_dict(m):
+    return {
+        "id": m.id, "service_id": m.service_id,
+        "cpu_usage": m.cpu_usage, "memory_usage": m.memory_usage,
+        "response_time": m.response_time, "error_rate": m.error_rate,
+        "recorded_at": ts(m.recorded_at),
+    }
+
+
+def log_to_dict(l):
+    return {"id": l.id, "service_id": l.service_id, "log_level": l.log_level,
+            "message": l.message, "timestamp": ts(l.timestamp)}
+
+
+def action_to_dict(a):
+    return {
+        "id": a.id, "incident_id": a.incident_id, "action_key": a.action_key,
+        "recommended_action": a.recommended_action, "explanation": a.explanation,
+        "approval_status": a.approval_status, "execution_status": a.execution_status,
+        "recovery_result": a.recovery_result, "approved_by": a.approved_by,
+        "before_metrics": _loads(a.before_metrics), "after_metrics": _loads(a.after_metrics),
+        "created_at": ts(a.created_at), "executed_at": ts(a.executed_at),
+        "incident_type": a.incident.incident_type if a.incident else None,
+        "service_name": a.incident.service.service_name if a.incident else None,
+    }
+
+
+def incident_to_dict(i):
+    latest = i.actions[-1] if i.actions else None
+    return {
+        "id": i.id, "service_id": i.service_id, "service_name": i.service.service_name,
+        "incident_type": i.incident_type, "severity": i.severity,
+        "description": i.description, "root_cause": i.root_cause, "status": i.status,
+        "ai_analysis": _loads(i.ai_analysis), "created_at": ts(i.created_at),
+        "latest_action": action_to_dict(latest) if latest else None,
+    }
